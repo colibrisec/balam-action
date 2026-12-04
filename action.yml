@@ -1,21 +1,21 @@
 name: 'balam upload'
-description: 'Upload a scan report (Trivy, Semgrep, SARIF, ojo, etc.) to Balam via reimport-scan'
+description: 'Upload a scan report (Trivy, Semgrep, SARIF, ojo, etc.) to Balam via reimport-scan, optionally as a pull request branch'
 branding:
   icon: 'upload-cloud'
   color: 'red'
 
 inputs:
   file:
-    description: 'Path to the report file to upload'
-    required: true
+    description: 'Path to the report file to upload. In upload mode file and/or sbom-file is required; optional in branch-report mode; unused in branch-cleanup mode.'
+    default: ''
   scan-type:
-    description: "Balam scan_type, e.g. 'Trivy Scan', 'Semgrep JSON Report', 'SARIF', 'OJO Scan'"
-    required: true
+    description: "Balam scan_type, e.g. 'Trivy Scan', 'Semgrep JSON Report', 'SARIF', 'OJO Scan'. Required whenever file is uploaded."
+    default: ''
   balam-url:
     description: 'Balam base URL'
     required: true
   balam-token:
-    description: 'Balam personal API token'
+    description: 'Balam personal API token. In the branch modes an empty token (pull request from a fork) skips the step with a notice.'
     required: true
   product-name:
     description: 'Balam product name (auto-creates if missing). Alternative to product-id.'
@@ -35,11 +35,44 @@ inputs:
   test-title:
     description: 'Balam test title (optional)'
     default: ''
+  sbom-file:
+    description: 'CycloneDX or SPDX SBOM to import into the product (import-sbom), as branch-tag when set. The product must already exist (it is created by the scan upload if file is also given).'
+    default: ''
+  branch-tag:
+    description: "Branch the results belong to, e.g. github.head_ref. Empty or the product's default branch = default branch. Requires Balam v0.3.2+; on older servers the step is skipped with a warning."
+    default: ''
+  commit-hash:
+    description: 'Commit the scan ran on (optional, recorded with the import)'
+    default: ''
+  build-id:
+    description: 'CI build identifier (optional, recorded with the import)'
+    default: ''
+  mode:
+    description: "upload (default): import file. branch-report: import file (if given) as branch-tag, compare the branch with the default branch, post or update the pull request comment, and fail on the gate. branch-cleanup: delete branch-tag's results (pull request closed)."
+    default: 'upload'
+  fail-on:
+    description: 'branch-report: fail when the branch adds findings at this severity or above (Critical, High, Medium, Low, Info). Empty = report only.'
+    default: ''
+  fail-on-denied-license:
+    description: "branch-report: 'true' to fail when the branch adds components with a denied license"
+    default: 'false'
+  github-token:
+    description: 'branch-report: token used to post the pull request comment (needs pull-requests: write). Empty = no comment.'
+    default: ${{ github.token }}
+  pr-number:
+    description: "branch-report: pull request to comment on. Defaults to the event's pull request; set it for workflow_run and similar triggers."
+    default: ''
+
+outputs:
+  gate:
+    description: 'branch-report: the quality gate verdict, passed or failed'
+    value: ${{ steps.balam.outputs.gate }}
 
 runs:
   using: 'composite'
   steps:
     - name: Upload report to Balam
+      id: balam
       shell: bash
       run: bash "${{ github.action_path }}/upload.sh"
       env:
@@ -53,3 +86,13 @@ runs:
         ENGAGEMENT_ID: ${{ inputs.engagement-id }}
         PRODUCT_TYPE_NAME: ${{ inputs.product-type-name }}
         TEST_TITLE: ${{ inputs.test-title }}
+        BRANCH_TAG: ${{ inputs.branch-tag }}
+        COMMIT_HASH: ${{ inputs.commit-hash }}
+        BUILD_ID: ${{ inputs.build-id }}
+        MODE: ${{ inputs.mode }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        FAIL_ON_DENIED_LICENSE: ${{ inputs.fail-on-denied-license }}
+        COMMENT_TOKEN: ${{ inputs.github-token }}
+        ACTIONS_TOKEN: ${{ github.token }}
+        SBOM_FILE: ${{ inputs.sbom-file }}
+        PR_NUMBER: ${{ inputs.pr-number }}

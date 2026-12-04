@@ -14,3 +14,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash test/test_upload.sh
+      - run: bash test/test_branch.sh

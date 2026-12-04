@@ -41,6 +41,7 @@ while [ $# -gt 0 ]; do
 done
 { echo "CALL $method $url"; printf 'ARG %s\n' "${argv[@]}"; } >> "$CURL_LOG"
 code=200 body='{}' headers=""
+default_products='{"results":[{"id":"p-uuid-1","name":"my app"}]}'
 case "$method $url" in
   "GET "*/api/v2/branches)            code="${STUB_PROBE:-400}" ;;
   "POST "*/api/v2/reimport-scan)      body='{"test_id":"t1"}' ;;
@@ -48,6 +49,12 @@ case "$method $url" in
     headers="X-Balam-Gate: ${STUB_GATE:-passed}"
     body=$'<!-- balam-branch-report -->\n## Balam: branch report' ;;
   "DELETE "*/api/v2/branches\?*)      body='{"findings_deleted":3}' ;;
+  "GET "*/api/v2/products\?*)
+    body="${STUB_PRODUCTS:-$default_products}" ;;
+  "POST "*/api/v2/import-sbom)        body='{"components":1}' ;;
+  "GET "*/user)
+    if [ "${STUB_USER:-}" = fail ]; then code=403 body='{"message":"Resource not accessible by integration"}'
+    else body="{\"login\":\"${STUB_USER:-balam-bot}\"}"; fi ;;
   "GET "*/comments\?*page=1)          body="${STUB_COMMENTS:-[]}" ;;
   "GET "*/comments\?*)                body='[]' ;;
 esac
@@ -60,6 +67,8 @@ elif [ -n "$out" ]; then
 else
   printf '%s' "$body"
 fi
+# --fail-with-body: exit 22 on HTTP errors.
+[ -n "$wfmt" ] || [ "$code" -lt 400 ] || exit 22
 STUB
 chmod +x "$tmp/bin/curl"
 
@@ -127,11 +136,80 @@ contains "gate output" "gate=passed" "$(cat "$tmp/output")"
 
 # --- branch-report: updates the earlier comment in place ---
 run MODE=branch-report BRANCH_TAG="feature/x" COMMENT_TOKEN=ghtok \
-  STUB_COMMENTS='[{"id":41,"body":"lgtm"},{"id":42,"body":"<!-- balam-branch-report -->\nold"}]'
+  STUB_COMMENTS='[{"id":41,"body":"lgtm","user":{"login":"alice"}},{"id":42,"body":"<!-- balam-branch-report -->\nold","user":{"login":"balam-bot"}}]'
 [ "$rc" -eq 0 ] || { echo "FAIL: branch-report update rc=$rc: $out" >&2; fail=1; }
 not_contains "no file, no upload" "reimport-scan" "$log"
 contains "patches existing comment" "CALL PATCH https://api.github.test/repos/org/repo/issues/comments/42" "$log"
 not_contains "no new comment" "CALL POST https://api.github.test" "$log"
+
+# --- comment ownership ---
+others='[{"id":50,"body":"<!-- balam-branch-report -->\nplanted","user":{"login":"mallory"}}]'
+run MODE=branch-report BRANCH_TAG="feature/x" COMMENT_TOKEN=ghtok STUB_COMMENTS="$others"
+not_contains "never edits another user's marker comment" "CALL PATCH" "$log"
+contains "posts its own comment instead" "CALL POST https://api.github.test/repos/org/repo/issues/7/comments" "$log"
+
+mine='[{"id":60,"body":"<!-- balam-branch-report -->\nold","user":{"login":"balam-bot"}}]'
+run MODE=branch-report BRANCH_TAG="feature/x" COMMENT_TOKEN=ghtok STUB_USER=fail STUB_COMMENTS="$mine"
+contains "user lookup on the forge API" "CALL GET https://api.github.test/user" "$log"
+not_contains "unknown user: no edit" "CALL PATCH" "$log"
+contains "unknown user: new comment" "CALL POST https://api.github.test/repos/org/repo/issues/7/comments" "$log"
+
+bot='[{"id":70,"body":"<!-- balam-branch-report -->\nold","user":{"login":"github-actions[bot]"}}]'
+run MODE=branch-report BRANCH_TAG="feature/x" COMMENT_TOKEN=ghtok ACTIONS_TOKEN=ghtok \
+  STUB_USER=fail STUB_COMMENTS="$bot"
+contains "Actions token edits github-actions[bot]'s comment" "CALL PATCH https://api.github.test/repos/org/repo/issues/comments/70" "$log"
+
+run MODE=branch-report BRANCH_TAG="feature/x" COMMENT_TOKEN=ghtok ACTIONS_TOKEN=ghtok \
+  FORGEJO_ACTIONS=true STUB_USER=fail STUB_COMMENTS="$bot"
+not_contains "no github-actions[bot] fallback on Forgejo" "CALL PATCH" "$log"
+
+# --- pr-number overrides the event (workflow_run) ---
+run MODE=branch-report BRANCH_TAG="feature/x" COMMENT_TOKEN=ghtok PR_NUMBER=12 GITHUB_EVENT_PATH=""
+contains "comments on pr-number" "CALL POST https://api.github.test/repos/org/repo/issues/12/comments" "$log"
+
+# --- SBOM ---
+sbom="$tmp/sbom.cdx.json"
+echo '{"bomFormat":"CycloneDX"}' > "$sbom"
+
+run SBOM_FILE="$sbom"
+[ "$rc" -eq 0 ] || { echo "FAIL: sbom-only upload rc=$rc: $out" >&2; fail=1; }
+contains "looks up product by name" "CALL GET https://balam.example.com/api/v2/products?limit=200" "$log"
+contains "imports sbom" "CALL POST https://balam.example.com/api/v2/import-sbom" "$log"
+contains "sbom product_id" "ARG product_id=p-uuid-1" "$log"
+not_contains "sbom default branch: no branch_tag" "branch_tag=" "$log"
+not_contains "sbom-only: no scan import" "reimport-scan" "$log"
+not_contains "sbom without branch: no probe" "CALL GET https://balam.example.com/api/v2/branches" "$log"
+
+run FILE="$report" SCAN_TYPE="Trivy Scan" SBOM_FILE="$sbom" BRANCH_TAG="feature/x" \
+  PRODUCT_ID="0b6c6d8e-1111-4222-8333-444455556666"
+[ "$rc" -eq 0 ] || { echo "FAIL: scan+sbom upload rc=$rc: $out" >&2; fail=1; }
+not_contains "product-id: no product lookup" "api/v2/products" "$log"
+contains "sbom product_id from input" "ARG product_id=0b6c6d8e-1111-4222-8333-444455556666" "$log"
+order="$(grep -o 'CALL [A-Z]* [^ ]*/api/v2/[a-z-]*' "$CURL_LOG" | awk '{print $3}' | sed 's|.*/api/v2/||' | tr '\n' ' ')"
+contains "scan before sbom" "branches reimport-scan import-sbom" "$order"
+sbom_args="$(sed -n '/import-sbom/,$p' "$CURL_LOG")"
+contains "sbom branch_tag" "ARG branch_tag=feature/x" "$sbom_args"
+contains "sbom file via -F" "ARG file=@$sbom" "$sbom_args"
+
+run SBOM_FILE="$sbom" STUB_PRODUCTS='{"results":[{"id":"x","name":"my app 2"}]}'
+[ "$rc" -ne 0 ] || { echo "FAIL: unknown product should fail the sbom upload" >&2; fail=1; }
+contains "unknown product message" "not found" "$out"
+not_contains "unknown product: no sbom import" "import-sbom" "$log"
+
+run SBOM_FILE="$sbom" BRANCH_TAG="feature/x" STUB_PROBE=404
+[ "$rc" -eq 0 ] || { echo "FAIL: old-server sbom should skip, rc=$rc" >&2; fail=1; }
+not_contains "old server: no sbom import" "import-sbom" "$log"
+
+run MODE=branch-report BRANCH_TAG="feature/x" SBOM_FILE="$sbom"
+[ "$rc" -eq 0 ] || { echo "FAIL: branch-report with sbom rc=$rc: $out" >&2; fail=1; }
+order="$(grep -o 'CALL [A-Z]* [^ ?]*' "$CURL_LOG" | sed 's|.*/api/v2/||' | tr '\n' ' ')"
+contains "sbom before compare" "import-sbom branches/compare" "$order"
+
+run SBOM_FILE="$tmp/missing.json"
+[ "$rc" -ne 0 ] || { echo "FAIL: missing sbom-file should fail" >&2; fail=1; }
+
+run
+[ "$rc" -ne 0 ] || { echo "FAIL: upload with neither file nor sbom-file should fail" >&2; fail=1; }
 
 # --- branch-report: no token = no comment ---
 run MODE=branch-report BRANCH_TAG="feature/x" COMMENT_TOKEN=""

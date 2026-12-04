@@ -42,6 +42,7 @@ Mint `balam-token` as a personal API token in Balam and store it as a repo/org s
 | `engagement-name` / `engagement-id` | one of | Name auto-creates the engagement |
 | `product-type-name` | no | |
 | `test-title` | no | |
+| `sbom-file` | no | CycloneDX/SPDX SBOM imported via `import-sbom` (as `branch-tag` when set). The product must exist; it's looked up by `product-id`, else by exact `product-name` |
 | `branch-tag` | no | Branch the results belong to. Empty or the product's default branch = default branch (today's behaviour) |
 | `commit-hash` | no | Recorded with the import |
 | `build-id` | no | Recorded with the import |
@@ -49,8 +50,11 @@ Mint `balam-token` as a personal API token in Balam and store it as a repo/org s
 | `fail-on` | no | `branch-report`: `Critical`, `High`, `Medium`, `Low` or `Info`. Empty = report only |
 | `fail-on-denied-license` | no | `branch-report`: `true` to also fail on new denied licenses |
 | `github-token` | no | `branch-report`: posts the PR comment. Defaults to `github.token`; empty = no comment |
+| `pr-number` | no | `branch-report`: PR to comment on. Defaults to the event's PR; set it for `workflow_run` triggers |
 
-`file` and `scan-type` are required in `upload` mode, optional in `branch-report` mode.
+In `upload` mode `file` (with `scan-type`) and/or `sbom-file` is required; in
+`branch-report` mode both are optional. When both are given the scan is imported first, so
+a `product-name` the scan auto-creates is there for the SBOM.
 
 ## Outputs
 
@@ -63,11 +67,14 @@ Mint `balam-token` as a personal API token in Balam and store it as a repo/org s
 Requires Balam v0.3.2 or later. Results imported with a `branch-tag` other than the
 product's default branch are kept apart from the default branch's findings.
 
-- `mode: branch-report` imports `file` (if given) as `branch-tag`, fetches Balam's
+- `mode: branch-report` imports `file` and `sbom-file` (if given) as `branch-tag`, fetches Balam's
   comparison of that branch with the default branch, writes it to the job summary,
   posts it as a PR comment (updating the same comment on later pushes), and fails the
   step when the branch adds findings at `fail-on` or above. Leave `file` empty to compare
   after uploading several reports in earlier `upload` steps with the same `branch-tag`.
+  Only a comment written by the `github-token`'s own user is updated (looked up via
+  `GET /user`; GitHub's Actions token is taken to be `github-actions[bot]`). Otherwise a
+  new comment is posted.
 - `mode: branch-cleanup` deletes the branch's results; run it when the PR is closed.
   The token needs the writer role on the product.
 
@@ -103,6 +110,7 @@ jobs:
           branch-tag: ${{ github.head_ref }}
           commit-hash: ${{ github.event.pull_request.head.sha }}
           build-id: ${{ github.run_id }}
+          sbom-file: sbom.cdx.json   # optional
           fail-on: High
 
   cleanup:
@@ -118,7 +126,16 @@ jobs:
           branch-tag: ${{ github.head_ref }}
 ```
 
-The branch modes need `jq` (preinstalled on GitHub-hosted runners).
+The branch modes and `sbom-file` with `product-name` need `jq` (preinstalled on
+GitHub-hosted runners).
+
+## Changelog
+
+- **v1.1.0**: feature-branch / pull request support (`branch-tag`, `commit-hash`,
+  `build-id`, `mode: branch-report|branch-cleanup`, `fail-on`, `fail-on-denied-license`,
+  `github-token`, `pr-number`, `gate` output), SBOM import (`sbom-file`), form values sent
+  with `--form-string`. Backwards compatible: with the new inputs empty, uploads behave as
+  in v1.0.
 
 ## Development
 

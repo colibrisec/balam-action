@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Sends a scan report to Balam. MODE (default upload):
-#   upload          reimport-scan FILE; with BRANCH_TAG, as that branch
-#   branch-report   upload FILE (optional) as BRANCH_TAG, compare the branch
+#   upload          reimport-scan FILE and/or import-sbom SBOM_FILE; with
+#                   BRANCH_TAG, as that branch
+#   branch-report   upload FILE and SBOM_FILE (both optional) as BRANCH_TAG,
+#                   compare the branch
 #                   with the default branch, post/update the PR comment and
 #                   fail when the gate fails
 #   branch-cleanup  delete BRANCH_TAG's results (pull request closed)
@@ -69,6 +71,50 @@ upload() {
   echo
 }
 
+# Prints the product's UUID: PRODUCT_ID, or the product named PRODUCT_NAME.
+product_uuid() {
+  if [ -n "${PRODUCT_ID:-}" ]; then
+    echo "$PRODUCT_ID"
+    return 0
+  fi
+  local id
+  id="$(balam "$BALAM_URL/api/v2/products?limit=200"     | jq -r --arg n "$PRODUCT_NAME" '[.results[]? | select(.name == $n)][0].id // empty')"     || die "could not list Balam products"
+  [ -n "$id" ] || die "Balam product '$PRODUCT_NAME' not found (sbom-file needs an existing product)"
+  echo "$id"
+}
+
+# import-sbom takes the product UUID, not its name.
+upload_sbom() {
+  local pid sargs
+  pid="$(product_uuid)"
+  sargs=(-X POST "$BALAM_URL/api/v2/import-sbom" --form-string "product_id=$pid")
+  [ -z "${BRANCH_TAG:-}" ] || sargs+=(--form-string "branch_tag=$BRANCH_TAG")
+  sargs+=(-F "file=@$SBOM_FILE")
+  balam "${sargs[@]}"
+  echo
+}
+
+forge() {
+  curl -sS --fail-with-body -H "Authorization: token $COMMENT_TOKEN" \
+    -H 'Accept: application/json' "$@"
+}
+
+# Prints the login of COMMENT_TOKEN's user, or nothing if unknown.
+# GITHUB_API_URL is https://api.github.com on GitHub and <host>/api/v1 on
+# Forgejo/Gitea, so $GITHUB_API_URL/user is the right endpoint on both.
+# GitHub's Actions token can't read /user, but its comments are always by
+# github-actions[bot].
+token_login() {
+  local login=""
+  login="$(forge "${GITHUB_API_URL:-https://api.github.com}/user" 2>/dev/null \
+    | jq -r '.login // empty' 2>/dev/null)" || login=""
+  if [ -z "$login" ] && [ -n "${ACTIONS_TOKEN:-}" ] && [ "$COMMENT_TOKEN" = "$ACTIONS_TOKEN" ] \
+    && [ -z "${GITEA_ACTIONS:-}" ] && [ -z "${FORGEJO_ACTIONS:-}" ]; then
+    login='github-actions[bot]'
+  fi
+  echo "$login"
+}
+
 # Prints the pull request number from PR_NUMBER or the event payload.
 pr_number() {
   if [ -n "${PR_NUMBER:-}" ]; then
@@ -79,9 +125,10 @@ pr_number() {
 }
 
 # Posts $1 as the pull request comment, or updates the comment an earlier run
-# posted (the one starting with MARKER).
+# posted (the one starting with MARKER). Only comments written by the token's
+# own user are edited; if that user is unknown, a new comment is posted.
 post_comment() {
-  local body_file="$1" pr api resp id existing="" page=1
+  local body_file="$1" pr api resp id me existing="" page=1
   [ -n "${COMMENT_TOKEN:-}" ] || return 0
   pr="$(pr_number)"
   if [ -z "$pr" ] || [ -z "${GITHUB_REPOSITORY:-}" ]; then
@@ -89,16 +136,14 @@ post_comment() {
     return 0
   fi
   api="${GITHUB_API_URL:-https://api.github.com}/repos/$GITHUB_REPOSITORY"
-  forge() {
-    curl -sS --fail-with-body -H "Authorization: token $COMMENT_TOKEN" \
-      -H 'Accept: application/json' "$@"
-  }
+  me="$(token_login)"
+  [ -n "$me" ] || echo "::notice::Could not tell which user the github-token belongs to; posting a new comment instead of updating one"
   # per_page for GitHub, limit for Forgejo/Gitea.
-  while [ "$page" -le 30 ]; do
+  while [ -n "$me" ] && [ "$page" -le 30 ]; do
     resp="$(forge "$api/issues/$pr/comments?per_page=100&limit=100&page=$page")" || return 1
     [ "$(jq 'length' <<<"$resp")" -gt 0 ] || break
-    id="$(jq -r --arg m "$MARKER" \
-      '[.[] | select((.body // "") | startswith($m))][-1].id // empty' <<<"$resp")"
+    id="$(jq -r --arg m "$MARKER" --arg me "$me" \
+      '[.[] | select(((.body // "") | startswith($m)) and .user.login == $me)][-1].id // empty' <<<"$resp")"
     [ -z "$id" ] || existing="$id"
     page=$((page + 1))
   done
@@ -122,13 +167,27 @@ have_token() {
 }
 
 main_upload() {
-  : "${FILE:?}" "${BALAM_URL:?}" "${BALAM_TOKEN:?}" "${SCAN_TYPE:?}"
-  [ -f "$FILE" ] || { echo "balam-upload: file not found: $FILE" >&2; exit 1; }
+  : "${BALAM_URL:?}" "${BALAM_TOKEN:?}"
+  [ -n "${FILE:-}" ] || [ -n "${SBOM_FILE:-}" ] || die "file or sbom-file is required"
+  if [ -n "${FILE:-}" ]; then
+    : "${SCAN_TYPE:?}"
+    [ -f "$FILE" ] || { echo "balam-upload: file not found: $FILE" >&2; exit 1; }
+  fi
+  if [ -n "${SBOM_FILE:-}" ]; then
+    [ -f "$SBOM_FILE" ] || die "sbom-file not found: $SBOM_FILE"
+    require_product
+  fi
   if [ -n "${BRANCH_TAG:-}" ]; then
     branch_support || return 0
   fi
-  build_args
-  curl "${args[@]}"
+  if [ -n "${FILE:-}" ]; then
+    build_args
+    curl "${args[@]}"
+  fi
+  if [ -n "${SBOM_FILE:-}" ]; then
+    [ -z "${FILE:-}" ] || echo
+    upload_sbom
+  fi
 }
 
 main_branch_report() {
@@ -137,6 +196,7 @@ main_branch_report() {
   [ -n "${BRANCH_TAG:-}" ] || die "branch-tag is required in branch-report mode"
   require_product
   [ -z "${FILE:-}" ] || [ -f "$FILE" ] || die "file not found: $FILE"
+  [ -z "${SBOM_FILE:-}" ] || [ -f "$SBOM_FILE" ] || die "sbom-file not found: $SBOM_FILE"
   case "${FAIL_ON:-}" in
     ''|Critical|High|Medium|Low|Info) ;;
     *) die "fail-on must be Critical, High, Medium, Low or Info (got '$FAIL_ON')" ;;
@@ -144,6 +204,7 @@ main_branch_report() {
   branch_support || return 0
 
   [ -z "${FILE:-}" ] || upload
+  [ -z "${SBOM_FILE:-}" ] || upload_sbom
 
   local q gate
   q="$(branch_query)&format=markdown"
